@@ -22,6 +22,8 @@ public class AgentPatrolNetworking : MonoBehaviour
     private EnemyAINetworking enemyAI;
 
     [HideInInspector] public bool isPatroling;
+
+    public float DefaultSpeed => defaultSpeed;
     
     void Start()
     {

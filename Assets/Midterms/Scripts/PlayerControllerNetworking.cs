@@ -257,7 +257,7 @@ public class PlayerControllerNetworking : NetworkBehaviour
 
         lightCharges.Value--;
 
-        closestEnemy.DestroyByLightServer();
+        closestEnemy.TakeDamageServer(OwnerClientId);
     }
 
     [Rpc(SendTo.Server, InvokePermission = RpcInvokePermission.Owner)]

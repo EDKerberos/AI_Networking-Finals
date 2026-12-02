@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.AI;
 using Unity.Netcode;
@@ -8,7 +9,9 @@ public class EnemyAINetworking : NetworkBehaviour
     {
         Patrol,
         Alert,
-        Attack,
+        Chase,
+        Retreat,
+        Recovering,
         Attacking
     }
 
@@ -37,7 +40,15 @@ public class EnemyAINetworking : NetworkBehaviour
     private float investigateTimer;
     private bool investigationDestinationSet;
 
-    private float attackTimer;
+    [Header("Retreat Config")]
+    [SerializeField] private Transform retreatPosition;
+    [SerializeField] private float retreatSpeed;
+
+    [Header("Recovery Config")]
+    [SerializeField] private float recoveryTime;
+    private float recoveryTimer;
+
+    private HashSet<ulong> playersWhoDamaged = new();
 
     private NetworkVariable<bool> isDead = new NetworkVariable<bool>(
         false,
@@ -45,17 +56,12 @@ public class EnemyAINetworking : NetworkBehaviour
         NetworkVariableWritePermission.Server
     );
 
-    /*[Header("Color Changer")]
-    [SerializeField] private Material patrolColor;
-    [SerializeField] private Material alertColor;
-    [SerializeField] private Material attackColor;*/
-
     private State currentState = State.Patrol;
     private InvestigationPhase investigationPhase;
-    private Vector3 rememberPos;
 
+    private Vector3 rememberPos;
     private NavMeshAgent agent;
-    //private MeshRenderer meshRenderer;
+
     private AgentPatrolNetworking patrolScript;
     private EnemyVisionNetworking vision;
 
@@ -64,7 +70,6 @@ public class EnemyAINetworking : NetworkBehaviour
     void Awake()
     {
         agent = GetComponent<NavMeshAgent>();
-        //meshRenderer = GetComponent<MeshRenderer>();
         patrolScript = GetComponent<AgentPatrolNetworking>();
         vision = GetComponent<EnemyVisionNetworking>();
     }     
@@ -83,25 +88,36 @@ public class EnemyAINetworking : NetworkBehaviour
         switch (currentState)
         {
             case State.Patrol:
-                //SetMaterial(patrolColor);
                 Patrol();
                 break;
 
             case State.Alert:
-                //SetMaterial(alertColor);
                 Alert();
                 break;
 
-            case State.Attack:
-                //SetMaterial(attackColor);
-                Attack();
+            case State.Chase:
+                Chase();
                 break;
+
+            case State.Retreat:
+                Retreat();
+                break;
+
+            case State.Recovering:
+                Recovering();
+                break;
+
             case State.Attacking:
-                //SetMaterial(attackColor);
                 Attacking();
                 break;
         }
     }
+
+    /*
+    =================
+    PATROL
+    =================
+    */
 
     private void Patrol()
     {
@@ -112,7 +128,7 @@ public class EnemyAINetworking : NetworkBehaviour
             patrolScript.isPatroling = false;
 
             rememberPos = visiblePlayer.position;
-            currentState = State.Attack;
+            currentState = State.Chase;
             return;
         }
 
@@ -122,12 +138,18 @@ public class EnemyAINetworking : NetworkBehaviour
         }
     }
 
+    /*
+    =================
+    ALERT & INVESTIGATION
+    =================
+    */
+
     private void Alert()
     {
         if (visiblePlayer != null)
         {
             rememberPos = visiblePlayer.position;
-            currentState = State.Attack;
+            currentState = State.Chase;
             return;
         }
 
@@ -209,7 +231,53 @@ public class EnemyAINetworking : NetworkBehaviour
         }
     }
 
-    private void Attack()
+    private void BeginInvestigation()
+    {
+        investigationPhase = InvestigationPhase.Waiting;
+        investigateTimer = 0f;
+        investigationDestinationSet = false;
+
+        patrolScript.isPatroling = false;
+        agent.isStopped = true;
+        agent.ResetPath();
+
+        currentState = State.Alert;
+    }
+
+    private void StartSearching()
+    {
+        investigationPhase = InvestigationPhase.Searching;
+        investigateTimer = 0f;
+        investigationDestinationSet = false;
+
+        agent.isStopped = true;
+        agent.ResetPath();
+        agent.velocity = Vector3.zero;
+
+        // save current facing direction
+        //searchStartAngle = transform.eulerAngles.y;
+        searchRotatedAngle = 0f;
+    }
+
+    private void FinishInvestigation()
+    {
+        investigateTimer = 0f;
+        investigationDestinationSet = false;
+
+        agent.isStopped = false;
+        agent.ResetPath();
+
+        currentState = State.Patrol;
+        patrolScript.ResumePatrol();
+    }
+
+    /*
+    =================
+    CHASE
+    =================
+    */
+
+    private void Chase()
     {
         patrolScript.isPatroling = false;
 
@@ -225,8 +293,8 @@ public class EnemyAINetworking : NetworkBehaviour
         agent.SetDestination(rememberPos);
 
         float distance = Vector3.Distance(
-        transform.position,
-        visiblePlayer.position
+            transform.position,
+            visiblePlayer.position
         );
 
         if (distance <= attackRange)
@@ -235,12 +303,21 @@ public class EnemyAINetworking : NetworkBehaviour
         }
     }
 
+    /*
+    =================
+    HAUNTING
+    =================
+    */
+
     private void StartAttacking()
     {
         if (visiblePlayer == null)
             return;
 
         trappedPlayer = visiblePlayer.GetComponentInParent<PlayerControllerNetworking>();
+
+        if (trappedPlayer == null)
+            return;
 
         agent.isStopped = true;
         agent.ResetPath();
@@ -272,7 +349,7 @@ public class EnemyAINetworking : NetworkBehaviour
 
             if (visiblePlayer != null)
             {
-                currentState = State.Attack;
+                currentState = State.Chase;
             }
             else
             {
@@ -290,61 +367,142 @@ public class EnemyAINetworking : NetworkBehaviour
         }
     }
 
-    private void BeginInvestigation()
-    {
-        investigationPhase = InvestigationPhase.Waiting;
-        investigateTimer = 0f;
-        investigationDestinationSet = false;
+    /*
+    =================
+    DAMAGE
+    =================
+    */
 
+    public void TakeDamageServer(ulong playerClientId)
+    {
+        if (!IsServer || !IsSpawned || isDead.Value)
+            return;
+
+        // dmg from the same player is ignored
+        if (!playersWhoDamaged.Add(playerClientId))
+            return;
+
+        // if dmg from both players has been received,
+        // die die die
+        if (playersWhoDamaged.Count >= 2)
+        {
+            DestroyByLightServer();
+            return;
+        }
+
+        BeginRetreat();
+    }
+
+    /*
+    =================
+    RETREAT
+    =================
+    */
+
+    private void BeginRetreat()
+    {
         patrolScript.isPatroling = false;
-        agent.isStopped = true;
-        agent.ResetPath();
 
-        currentState = State.Alert;
-    }
+        // in case haunting, release the player being haunted
+        if (trappedPlayer != null)
+        {
+            trappedPlayer.SetTrappedServer(false);
+            trappedPlayer = null;
+        }
 
-    private void StartSearching()
-    {
-        investigationPhase = InvestigationPhase.Searching;
-        investigateTimer = 0f;
-        investigationDestinationSet = false;
-
-        agent.isStopped = true;
-        agent.ResetPath();
-        agent.velocity = Vector3.zero;
-
-        // save current facing direction
-        searchStartAngle = transform.eulerAngles.y;
-        searchRotatedAngle = 0f;
-    }
-
-    private void FinishInvestigation()
-    {
-        investigateTimer = 0f;
-        investigationDestinationSet = false;
+        //vision.SetFOVVisible(true);
 
         agent.isStopped = false;
         agent.ResetPath();
 
+        agent.speed = retreatSpeed;
+
+        agent.SetDestination(retreatPosition.position);
+
+        currentState = State.Retreat;
+    }
+
+    private void Retreat()
+    {
+        agent.isStopped = false;
+
+        if (retreatPosition == null)
+            return;
+
+        if (agent.pathPending)
+            return;
+
+        if (agent.pathStatus == NavMeshPathStatus.PathInvalid || agent.pathStatus == NavMeshPathStatus.PathPartial)
+            return;
+
+        if (agent.hasPath && agent.remainingDistance <= agent.stoppingDistance + 0.15f)
+        {
+            BeginRecovery();
+        }
+        else if (!agent.hasPath && Vector3.Distance(transform.position, retreatPosition.position) <= Mathf.Max(agent.stoppingDistance, 0.5f))
+        {
+            BeginRecovery();
+        }
+    }
+
+    /*
+    =================
+    RECOVERY
+    =================
+    */
+
+    private void BeginRecovery()
+    {
+        agent.isStopped = true;
+        agent.ResetPath();
+        agent.velocity = Vector3.zero;
+
+        recoveryTimer = 0f;
+
+        currentState = State.Recovering;
+    }
+
+    private void Recovering()
+    {
+        agent.isStopped = true;
+
+        recoveryTimer += Time.deltaTime;
+
+        if (recoveryTimer >= recoveryTime)
+        {
+            FinishRecovery();
+        }
+    }
+
+    private void FinishRecovery()
+    {
+        recoveryTimer = 0f;
+
+        agent.speed = patrolScript.DefaultSpeed;
+
+        agent.isStopped = false;
+
         currentState = State.Patrol;
+
         patrolScript.ResumePatrol();
     }
 
-    /*private void SetMaterial(Material targetMaterial)
-    {
-        if (meshRenderer != null && targetMaterial != null)
-        {
-            meshRenderer.material = targetMaterial;
-        }
-    }*/
+    /*
+    =================
+    DEATH AF
+    =================
+    */
 
     public void DestroyByLightServer()
     {
         if (!IsServer || !IsSpawned || isDead.Value)
             return;
 
-        if (trappedPlayer)
+        if (trappedPlayer != null)
+        {
             trappedPlayer.SetTrappedServer(false);
+            trappedPlayer = null;
+        }
 
         isDead.Value = true;
     }
@@ -371,9 +529,12 @@ public class EnemyAINetworking : NetworkBehaviour
         }
     }
 
+    //
+
     public void HearSound(Vector3 soundPos)
     {
-        if (currentState == State.Attack)
+        if (!IsServer || currentState == State.Chase || currentState == State.Retreat ||
+            currentState == State.Recovering || isDead.Value)
             return;
 
         rememberPos = soundPos;
